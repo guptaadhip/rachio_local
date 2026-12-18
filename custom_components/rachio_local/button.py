@@ -119,12 +119,12 @@ class RachioRefreshProgramButton(RachioBaseButtonEntity):
 
     async def async_press(self) -> None:
         """Handle the button press - refresh program details."""
-        from aiohttp import ClientSession
+        from .utils import async_http_session
 
         _LOGGER.info(f"Refreshing program details for {self.program_id}")
 
         # Directly fetch fresh program details (single API call)
-        async with ClientSession() as session:
+        async with async_http_session(self.handler.hass) as session:
             details = await self.handler._fetch_program_details(session, self.program_id, force_refresh=True)
 
             if details and "program" in details:

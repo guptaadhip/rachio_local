@@ -145,16 +145,10 @@ class RachioDeviceStatusSensor(RachioBaseEntity, SensorEntity):
     def extra_state_attributes(self):
         d = self.handler.device_data
         return {
-            "serial_number": d.get("serialNumber"),
-            "mac_address": d.get("macAddress"),
-            "latitude": d.get("latitude"),
-            "longitude": d.get("longitude"),
-            "zip": d.get("zip"),
             "elevation": d.get("elevation"),
             "time_zone": d.get("timeZone"),
-            "webhooks": d.get("webhooks"),
-            "schedule_rules": d.get("scheduleRules"),
-            "flex_schedule_rules": d.get("flexScheduleRules"),
+            "schedule_rules_count": len(d.get("scheduleRules") or []),
+            "flex_schedule_rules_count": len(d.get("flexScheduleRules") or []),
         }
 
 class RachioRainSensorTrippedBinarySensor(RachioBaseEntity, SensorEntity):
@@ -460,16 +454,10 @@ class RachioConnectionSensor(RachioBaseEntity, SensorEntity):
     def extra_state_attributes(self):
         d = self.handler.device_data
         return {
-            "serial_number": d.get("serialNumber"),
-            "mac_address": d.get("macAddress"),
-            "latitude": d.get("latitude"),
-            "longitude": d.get("longitude"),
-            "zip": d.get("zip"),
             "elevation": d.get("elevation"),
             "time_zone": d.get("timeZone"),
-            "webhooks": d.get("webhooks"),
-            "schedule_rules": d.get("scheduleRules"),
-            "flex_schedule_rules": d.get("flexScheduleRules"),
+            "schedule_rules_count": len(d.get("scheduleRules") or []),
+            "flex_schedule_rules_count": len(d.get("flexScheduleRules") or []),
         }
 
 class RachioAPICallSensor(RachioBaseEntity, SensorEntity):
@@ -626,8 +614,6 @@ class RachioBaseStationConnectionSensor(RachioBaseEntity, SensorEntity):
 
         return {
             "id": base_station.get("id"),
-            "serial_number": base_station.get("serialNumber"),
-            "mac_address": base_station.get("macAddress"),
             "name": base_station.get("name"),
             "shared": base_station.get("shared"),
             "created": base_station.get("created"),
@@ -832,30 +818,18 @@ class RachioSmartHoseTimerProgramSensor(RachioBaseEntity, SensorEntity):
 
         if not current_program:
             return "unavailable"
-            # Verbose debug - commented out to reduce log noise (property called frequently on every state update)       
-            #_LOGGER.debug(f"[ProgramSensor] program_id={self.program_id}: State decision: unavailable (no current_program)")
-            return "unavailable"
         # Check if program is enabled (from getProgramV2 API)
         enabled = current_program.get("enabled", True)
         if not enabled:
-            return "disabled"
-            # Verbose debug - commented out to reduce log noise (property called frequently on every state update)
-            #_LOGGER.debug(f"[ProgramSensor] program_id={self.program_id}: State decision: disabled")
             return "disabled"
         # Check if program is currently active (running)
         active = current_program.get("active", False)
         if active:
             return "running"
-            # Verbose debug - commented out to reduce log noise (property called frequently on every state update)
-            #_LOGGER.debug(f"[ProgramSensor] program_id={self.program_id}: State decision: running")
-            return "running"
         # Check if next run has been manually skipped
         if hasattr(self.handler, 'program_run_summaries') and self.program_id in self.handler.program_run_summaries:
             summaries = self.handler.program_run_summaries[self.program_id]
             if summaries.get("next_run") and summaries["next_run"].get("manual_skip"):
-                return "skipped"
-                # Verbose debug - commented out to reduce log noise (property called frequently on every state update)
-                #_LOGGER.debug(f"[ProgramSensor] program_id={self.program_id}: State decision: skipped (manual_skip)")
                 return "skipped"
         # New: Check if there is a next run within the summary end days window
         # Only applies if enabled and not running/skipped

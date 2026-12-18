@@ -4,29 +4,27 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-import aiohttp
-from aiohttp import ClientSession
-
 from .const import (
     API_BASE_URL,
     CLOUD_BASE_URL,
     PERSON_INFO_ENDPOINT,
     PERSON_GET_ENDPOINT,
     VALVE_LIST_BASE_STATIONS_ENDPOINT,
-    DEVICE_GET_ENDPOINT,
-    DEVICE_CURRENT_SCHEDULE,
     DEVICE_TYPE_CONTROLLER,
     DEVICE_TYPE_SMART_HOSE_TIMER,
 )
+from .utils import async_http_session, encode_path_segment, get_request_timeout
 
 _LOGGER = logging.getLogger(__name__)
+
 
 class RachioAuth:
     """Class to make authenticated requests to Rachio APIs."""
 
-    def __init__(self, api_key: str) -> None:
+    def __init__(self, api_key: str, hass=None) -> None:
         """Initialize Rachio authentication."""
         self.api_key = api_key
+        self.hass = hass
         self.user_id = None
         self.headers = {"Authorization": f"Bearer {api_key}"}
 
@@ -43,10 +41,11 @@ class RachioAuth:
 
     async def async_get_user_info(self) -> dict[str, Any]:
         """Get user info from Rachio API."""
-        async with ClientSession() as session:
+        async with async_http_session(self.hass) as session:
             async with session.get(
                 f"{API_BASE_URL}/{PERSON_INFO_ENDPOINT}",
                 headers=self.headers,
+                timeout=get_request_timeout(),
             ) as resp:
                 self._log_rate_limits(resp)
                 resp.raise_for_status()
@@ -59,13 +58,16 @@ class RachioAuth:
         if not self.user_id:
             await self.async_get_user_info()
 
+        encoded_user_id = encode_path_segment(self.user_id)
         devices = []
-        # Discover controllers
-        async with ClientSession() as session:
+        async with async_http_session(self.hass) as session:
+            # Discover controllers
             async with session.get(
-                f"{API_BASE_URL}/{PERSON_GET_ENDPOINT.format(id=self.user_id)}",
+                f"{API_BASE_URL}/{PERSON_GET_ENDPOINT.format(id=encoded_user_id)}",
                 headers=self.headers,
+                timeout=get_request_timeout(),
             ) as resp:
+                self._log_rate_limits(resp)
                 resp.raise_for_status()
                 data = await resp.json()
                 for device in data.get("devices", []):
@@ -73,12 +75,14 @@ class RachioAuth:
                     if any(x in model for x in ["GENERATION", "8ZULW", "16ZULW"]):
                         device["device_type"] = DEVICE_TYPE_CONTROLLER
                         devices.append(device)
-        # Discover smart hose timers
-        async with ClientSession() as session:
+
+            # Discover smart hose timers
             async with session.get(
-                f"{CLOUD_BASE_URL}{VALVE_LIST_BASE_STATIONS_ENDPOINT.format(userId=self.user_id)}",
+                f"{CLOUD_BASE_URL}{VALVE_LIST_BASE_STATIONS_ENDPOINT.format(userId=encoded_user_id)}",
                 headers=self.headers,
+                timeout=get_request_timeout(),
             ) as resp:
+                self._log_rate_limits(resp)
                 if resp.status == 200:
                     data = await resp.json()
                     for timer in data.get("baseStations", []):

@@ -1,11 +1,15 @@
 """Constants for the Rachio Local integration."""
 
 DOMAIN = "rachio_local"
-VERSION = "2.5.2"
+VERSION = "2.6.0"
 
 # Configuration
 CONF_API_KEY = "api_key"
 DEFAULT_NAME = "Rachio"
+
+# Network / HTTP Safety
+DEFAULT_REQUEST_TIMEOUT = 20  # seconds
+MAX_RATE_LIMIT_SLEEP = 60  # seconds
 
 # State Constants
 STATE_ONLINE = "online"
