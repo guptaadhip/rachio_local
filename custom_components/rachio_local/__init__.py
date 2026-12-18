@@ -4,12 +4,9 @@ from __future__ import annotations
 import logging
 import asyncio
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any
-
-import aiohttp
-from aiohttp import ClientSession
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_API_KEY, Platform
@@ -22,6 +19,7 @@ from .const import (
     CLOUD_BASE_URL,
     DEVICE_GET_ENDPOINT,
     DEVICE_CURRENT_SCHEDULE,
+    MAX_RATE_LIMIT_SLEEP,
     VALVE_GET_BASE_STATION_ENDPOINT,
     VALVE_LIST_VALVES_ENDPOINT,
     ZONE_START,
@@ -32,7 +30,13 @@ from .const import (
 )
 from .auth import RachioAuth
 from .controller import RachioControllerHandler
+from .schemas import (
+    CREATE_PROGRAM_SCHEMA,
+    ENABLE_DISABLE_PROGRAM_SCHEMA,
+    UPDATE_PROGRAM_SCHEMA,
+)
 from .smart_hose_timer import RachioSmartHoseTimerHandler
+from .utils import async_http_session, get_request_timeout
 
 _LOGGER = logging.getLogger(__name__)
 PLATFORMS: list[Platform] = [
@@ -40,9 +44,11 @@ PLATFORMS: list[Platform] = [
 ]
 
 
-async def _handle_request(session, method: str, url: str, headers: dict) -> dict:
-    """Make request with rate limit handling."""
-    async with session.request(method, url, headers=headers) as resp:
+async def _handle_request(session, method: str, url: str, headers: dict) -> dict | None:
+    """Make request with bounded rate limit handling and explicit timeout."""
+    async with session.request(
+        method, url, headers=headers, timeout=get_request_timeout()
+    ) as resp:
         # Log rate limit info
         limit = resp.headers.get("X-RateLimit-Limit", "unknown")
         remaining = resp.headers.get("X-RateLimit-Remaining", "unknown")
@@ -59,17 +65,24 @@ async def _handle_request(session, method: str, url: str, headers: dict) -> dict
 
         if resp.status == 429:
             if "X-RateLimit-Reset" in resp.headers:
-                reset_time = parsedate_to_datetime(resp.headers["X-RateLimit-Reset"])
-                wait_time = (reset_time - datetime.utcnow()).total_seconds()
+                try:
+                    reset_time = parsedate_to_datetime(resp.headers["X-RateLimit-Reset"])
+                    if reset_time.tzinfo is None:
+                        reset_time = reset_time.replace(tzinfo=timezone.utc)
+                    raw_wait = (reset_time - datetime.now(timezone.utc)).total_seconds()
+                except (TypeError, ValueError):
+                    raw_wait = 5.0
+                wait_time = min(max(0.0, raw_wait) + 1.0, float(MAX_RATE_LIMIT_SLEEP))
                 _LOGGER.warning(
-                    "Rate limited! Limit=%s, Remaining=%s. Will reset at %s (in %.0f seconds)",
+                    "Rate limited! Limit=%s, Remaining=%s. Will reset at %s (sleeping %.0fs, capped at %ds)",
                     limit,
                     remaining,
                     reset,
-                    max(0, wait_time),
+                    wait_time,
+                    MAX_RATE_LIMIT_SLEEP,
                 )
                 if wait_time > 0:
-                    await asyncio.sleep(wait_time + 1)
+                    await asyncio.sleep(wait_time)
             else:
                 _LOGGER.warning(
                     "Rate limited! Limit=%s, Remaining=%s. No reset time provided.",
@@ -86,7 +99,7 @@ async def _handle_request(session, method: str, url: str, headers: dict) -> dict
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Rachio from config entry."""
     api_key = entry.data[CONF_API_KEY]
-    auth = RachioAuth(api_key)
+    auth = RachioAuth(api_key, hass=hass)
 
     try:
         await auth.async_get_user_info()
@@ -105,7 +118,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             if device.get("device_type") == "SMART_HOSE_TIMER":
                 handler = RachioSmartHoseTimerHandler(api_key, device, auth.user_id, hass, entry)
             else:
-                handler = RachioControllerHandler(api_key, device)
+                handler = RachioControllerHandler(api_key, device, hass=hass)
 
             # Load saved polling intervals from config entry options
             idle_key = f"idle_polling_interval_{device_id}"
@@ -195,6 +208,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     _LOGGER.error(f"Entity {program_entity_id} not found in registry. Available program sensors: {[e.entity_id for e in registry.entities.values() if e.domain == 'sensor' and e.platform == DOMAIN and '_program_' in e.unique_id]}")
                     return
             
+            # Verify entity belongs to this integration
+            if entity_entry.platform != DOMAIN:
+                _LOGGER.error(
+                    "Entity %s does not belong to %s (platform=%s)",
+                    program_entity_id,
+                    DOMAIN,
+                    entity_entry.platform,
+                )
+                return
+
             # Extract program_id from unique_id (format: {device_id}_program_{program_id})
             if "_program_" not in entity_entry.unique_id:
                 _LOGGER.error(
@@ -238,8 +261,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             _LOGGER.debug(f"API payload being sent: {payload}")
             
             try:
-                async with ClientSession() as session:
-                    async with session.put(url, json=payload, headers=handler.headers) as resp:
+                async with async_http_session(hass) as session:
+                    async with session.put(
+                        url,
+                        json=payload,
+                        headers=handler.headers,
+                        timeout=get_request_timeout(),
+                    ) as resp:
                         if resp.status == 200:
                             result = await resp.json()
                             _LOGGER.info(f"Successfully updated program {program_id}")
@@ -789,8 +817,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             _LOGGER.debug(f"API payload being sent to createProgramV2: {payload}")
             
             try:
-                async with ClientSession() as session:
-                    async with session.post(url, json=payload, headers=handler.headers) as resp:
+                async with async_http_session(hass) as session:
+                    async with session.post(
+                        url,
+                        json=payload,
+                        headers=handler.headers,
+                        timeout=get_request_timeout(),
+                    ) as resp:
                         if resp.status == 200:
                             result = await resp.json()
                             _LOGGER.info(f"Successfully created program '{create_data.get('name', 'Unknown')}' on device {device_id}")
@@ -1066,7 +1099,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         
                         if handler:
                             # Fetch current program details
-                            async with ClientSession() as session:
+                            async with async_http_session(hass) as session:
                                 details = await handler._fetch_program_details(session, program_id, force_refresh=True)
                                 
                                 if details and "program" in details:
@@ -1214,11 +1247,31 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             
             await _handle_program_update(call, update_data)
         
-        # Register services
-        hass.services.async_register(DOMAIN, "enable_program", handle_enable_program)
-        hass.services.async_register(DOMAIN, "disable_program", handle_disable_program)
-        hass.services.async_register(DOMAIN, "create_program", handle_create_program)
-        hass.services.async_register(DOMAIN, "update_program", handle_update_program)
+        # Register services with server-side voluptuous validation schemas
+        hass.services.async_register(
+            DOMAIN,
+            "enable_program",
+            handle_enable_program,
+            schema=ENABLE_DISABLE_PROGRAM_SCHEMA,
+        )
+        hass.services.async_register(
+            DOMAIN,
+            "disable_program",
+            handle_disable_program,
+            schema=ENABLE_DISABLE_PROGRAM_SCHEMA,
+        )
+        hass.services.async_register(
+            DOMAIN,
+            "create_program",
+            handle_create_program,
+            schema=CREATE_PROGRAM_SCHEMA,
+        )
+        hass.services.async_register(
+            DOMAIN,
+            "update_program",
+            handle_update_program,
+            schema=UPDATE_PROGRAM_SCHEMA,
+        )
         _LOGGER.info("Registered Smart Hose Timer program management services")
         
         return True
@@ -1231,13 +1284,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
     if unload_ok := await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
-        hass.data[DOMAIN].pop(entry.entry_id)
-        
-        # Unregister services
-        hass.services.async_remove(DOMAIN, "enable_program")
-        hass.services.async_remove(DOMAIN, "disable_program")
-        hass.services.async_remove(DOMAIN, "create_program")
-        hass.services.async_remove(DOMAIN, "update_program")
-        _LOGGER.info("Unregistered Smart Hose Timer program management services")
-        
+        hass.data[DOMAIN].pop(entry.entry_id, None)
+
+        # Only unregister services when no other Rachio Local entries remain loaded
+        if not hass.data.get(DOMAIN):
+            hass.services.async_remove(DOMAIN, "enable_program")
+            hass.services.async_remove(DOMAIN, "disable_program")
+            hass.services.async_remove(DOMAIN, "create_program")
+            hass.services.async_remove(DOMAIN, "update_program")
+            _LOGGER.info("Unregistered Smart Hose Timer program management services")
+
     return unload_ok

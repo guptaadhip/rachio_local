@@ -7,8 +7,6 @@ import time
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
-from aiohttp import ClientSession
-
 from .const import (
     API_BASE_URL,
     DEVICE_CURRENT_SCHEDULE,
@@ -20,7 +18,12 @@ from .const import (
     SCHEDULE_STOP,
     ZONE_START,
 )
-from .utils import get_update_interval
+from .utils import (
+    async_http_session,
+    encode_path_segment,
+    get_request_timeout,
+    get_update_interval,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -29,9 +32,10 @@ class RachioControllerHandler:
 
     OPTIMISTIC_WINDOW = 60  # seconds, increased from 30 for better UX
 
-    def __init__(self, api_key: str, device_data: dict) -> None:
+    def __init__(self, api_key: str, device_data: dict, hass=None) -> None:
         """Initialize the Rachio controller."""
         self.api_key = api_key
+        self.hass = hass
         self.device_data = device_data
         self.device_id = device_data["id"]
         self.type = device_data.get("device_type", "CONTROLLER")
@@ -56,7 +60,9 @@ class RachioControllerHandler:
 
     async def _make_request(self, session, url: str) -> dict | None:
         try:
-            async with session.get(url, headers=self.headers) as resp:
+            async with session.get(
+                url, headers=self.headers, timeout=get_request_timeout()
+            ) as resp:
                 self.api_call_count = int(resp.headers.get("X-RateLimit-Limit", self.api_call_count) or 0)
 
                 # Only update rate limit values if they're present (don't overwrite with None)
@@ -92,9 +98,10 @@ class RachioControllerHandler:
                     _LOGGER.debug(f"[POLL] Could not parse rate limit headers: {e}")
 
             _LOGGER.debug(f"[POLL] Updating controller: {self.device_id} at {datetime.now().isoformat()}")
-            async with ClientSession() as session:
+            encoded_device_id = encode_path_segment(self.device_id)
+            async with async_http_session(self.hass) as session:
                 # Device info
-                url = f"{API_BASE_URL}/{DEVICE_GET_ENDPOINT.format(id=self.device_id)}"
+                url = f"{API_BASE_URL}/{DEVICE_GET_ENDPOINT.format(id=encoded_device_id)}"
                 data = await self._make_request(session, url)
                 _LOGGER.debug(f"[POLL] Device info: status={data.get('status') if data else 'None'}, zones={len(data.get('zones', []) if data else [])}, schedules={len(data.get('scheduleRules', []) if data else [])}")
                 # Security: Commented out - logs entire API response which may contain sensitive data
@@ -134,7 +141,7 @@ class RachioControllerHandler:
                         _LOGGER.debug(f"[POLL] Device endpoint: WATERING zone_id={zone_id}, remaining={remaining}")
 
                 # Current schedule (for schedule info and fallback)
-                url = f"{API_BASE_URL}/{DEVICE_CURRENT_SCHEDULE.format(id=self.device_id)}"
+                url = f"{API_BASE_URL}/{DEVICE_CURRENT_SCHEDULE.format(id=encoded_device_id)}"
                 data = await self._make_request(session, url)
                 # Security: Commented out - logs entire API response which may contain sensitive data
                 # Also fixed incorrect log level (was WARNING, should be debug)
@@ -217,22 +224,25 @@ class RachioControllerHandler:
     async def async_set_standby(self, standby: bool) -> None:
         """Enable or disable standby on the irrigation controller."""
         endpoint = DEVICE_OFF if standby else DEVICE_ON
-        async with ClientSession() as session:
+        async with async_http_session(self.hass) as session:
             async with session.put(
                 f"{API_BASE_URL}/{endpoint}",
                 headers=self.headers,
                 json={"id": self.device_id},
+                timeout=get_request_timeout(),
             ) as response:
                 response.raise_for_status()
 
     async def async_start_zone(self, zone_id, duration=600):
         """Start a zone."""
-        async with ClientSession() as session:
+        async with async_http_session(self.hass) as session:
             url = f"{API_BASE_URL}/{ZONE_START}"
             payload = {"id": zone_id, "duration": duration}
             method = session.put
             _LOGGER.info("Starting zone: %s with payload: %s", url, payload)
-            async with method(url, headers=self.headers, json=payload) as resp:
+            async with method(
+                url, headers=self.headers, json=payload, timeout=get_request_timeout()
+            ) as resp:
                 _LOGGER.info("Start response status: %s", resp.status)
                 if resp.status >= 400:
                     _LOGGER.error("Start response text: %s", await resp.text())
@@ -255,11 +265,13 @@ class RachioControllerHandler:
 
     async def async_stop_zone(self, zone_id):
         """Stop a zone."""
-        async with ClientSession() as session:
+        async with async_http_session(self.hass) as session:
             url = f"{API_BASE_URL}/{DEVICE_STOP_WATER}"
             payload = {"id": self.device_id}
             _LOGGER.info("Stopping zone: %s with payload: %s", url, payload)
-            async with session.put(url, headers=self.headers, json=payload) as resp:
+            async with session.put(
+                url, headers=self.headers, json=payload, timeout=get_request_timeout()
+            ) as resp:
                 _LOGGER.info("Stop response status: %s", resp.status)
                 if resp.status == 204:
                     self.running_zones.pop(zone_id, None)
@@ -280,11 +292,13 @@ class RachioControllerHandler:
 
     async def async_set_rain_delay(self, duration_hours: int = 24):
         """Set rain delay for the controller (default 24 hours)."""
-        async with ClientSession() as session:
+        async with async_http_session(self.hass) as session:
             url = f"{API_BASE_URL}/device/rain_delay"
             payload = {"id": self.device_id, "duration": duration_hours * 3600}
             _LOGGER.info("Setting rain delay: %s with payload: %s", url, payload)
-            async with session.put(url, headers=self.headers, json=payload) as resp:
+            async with session.put(
+                url, headers=self.headers, json=payload, timeout=get_request_timeout()
+            ) as resp:
                 _LOGGER.info("Rain delay response status: %s", resp.status)
                 if resp.status >= 400:
                     _LOGGER.error("Rain delay response text: %s", await resp.text())
@@ -293,11 +307,13 @@ class RachioControllerHandler:
 
     async def async_clear_rain_delay(self):
         """Clear rain delay for the controller (set duration to 0)."""
-        async with ClientSession() as session:
+        async with async_http_session(self.hass) as session:
             url = f"{API_BASE_URL}/device/rain_delay"
             payload = {"id": self.device_id, "duration": 0}
             _LOGGER.info("Clearing rain delay: %s with payload: %s", url, payload)
-            async with session.put(url, headers=self.headers, json=payload) as resp:
+            async with session.put(
+                url, headers=self.headers, json=payload, timeout=get_request_timeout()
+            ) as resp:
                 _LOGGER.info("Clear rain delay response status: %s", resp.status)
                 if resp.status >= 400:
                     _LOGGER.error("Clear rain delay response text: %s", await resp.text())
@@ -374,13 +390,15 @@ class RachioControllerHandler:
 
     async def async_start_schedule(self, schedule_id, duration=None):
         """Start a schedule on the controller using the Rachio API and reflect state immediately with optimistic timing."""
-        async with ClientSession() as session:
+        async with async_http_session(self.hass) as session:
             url = f"{API_BASE_URL}/{SCHEDULE_START}"
             payload = {"id": schedule_id}
             if duration:
                 payload["duration"] = duration
             _LOGGER.info("Starting schedule: %s with payload: %s", url, payload)
-            async with session.put(url, headers=self.headers, json=payload) as resp:
+            async with session.put(
+                url, headers=self.headers, json=payload, timeout=get_request_timeout()
+            ) as resp:
                 _LOGGER.info("Start schedule response status: %s", resp.status)
                 response_text = await resp.text()
                 _LOGGER.debug("Start schedule response text: %s", response_text)
@@ -401,11 +419,13 @@ class RachioControllerHandler:
 
     async def async_stop_schedule(self, schedule_id):
         """Stop all watering on the controller using the Rachio API (device/stop_water) and reflect state immediately."""
-        async with ClientSession() as session:
+        async with async_http_session(self.hass) as session:
             url = f"{API_BASE_URL}/{DEVICE_STOP_WATER}"
             payload = {"id": self.device_id}
             _LOGGER.info("Stopping all watering: %s with payload: %s", url, payload)
-            async with session.put(url, headers=self.headers, json=payload) as resp:
+            async with session.put(
+                url, headers=self.headers, json=payload, timeout=get_request_timeout()
+            ) as resp:
                 _LOGGER.info("Stop watering response status: %s", resp.status)
                 response_text = await resp.text()
                 _LOGGER.debug("Stop watering response text: %s", response_text)

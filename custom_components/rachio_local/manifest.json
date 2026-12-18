@@ -1,11 +1,11 @@
 {
     "domain": "rachio_local",
     "name": "Rachio Local Control",
-    "codeowners": ["@biofects"],
+    "codeowners": ["@guptaadhip", "@biofects"],
     "config_flow": true,
     "dependencies": [],
-    "documentation": "https://github.com/biofects/rachio_local",
+    "documentation": "https://github.com/guptaadhip/rachio_local",
     "iot_class": "cloud_polling",
     "requirements": [],
-    "version": "2.5.2"
+    "version": "2.6.0"
 }

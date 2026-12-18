@@ -1,5 +1,37 @@
+from contextlib import asynccontextmanager
 from datetime import timedelta, datetime, timezone
 import email.utils
+import logging
+from urllib.parse import quote
+
+from aiohttp import ClientSession, ClientTimeout
+
+from .const import DEFAULT_REQUEST_TIMEOUT
+
+_LOGGER = logging.getLogger(__name__)
+
+
+def encode_path_segment(value: str) -> str:
+    """Safely URL-encode a single path segment to prevent path traversal or injection."""
+    return quote(str(value), safe="")
+
+
+def get_request_timeout(total: int = DEFAULT_REQUEST_TIMEOUT) -> ClientTimeout:
+    """Return a bounded aiohttp ClientTimeout for Rachio API calls."""
+    return ClientTimeout(total=total)
+
+
+@asynccontextmanager
+async def async_http_session(hass=None):
+    """Yield Home Assistant's managed ClientSession, or a bounded temporary session."""
+    if hass is not None:
+        from homeassistant.helpers.aiohttp_client import async_get_clientsession
+
+        yield async_get_clientsession(hass)
+    else:
+        async with ClientSession(timeout=get_request_timeout()) as session:
+            yield session
+
 
 def get_update_interval(handler) -> timedelta:
     """Smart polling: poll based on the currently running zone's remaining time, else schedule, else idle. Pause polling if API limit exceeded."""
@@ -17,11 +49,11 @@ def get_update_interval(handler) -> timedelta:
                         wait = (reset_dt - now).total_seconds()
                         if wait > 0:
                             return timedelta(seconds=min(wait, 1800))  # Wait until reset, max 30 min
-                    except Exception:
-                        pass
+                    except (TypeError, ValueError) as err:
+                        _LOGGER.debug("Could not parse rate-limit reset header: %s", err)
                 return timedelta(minutes=30)
-        except Exception:
-            pass
+        except (TypeError, ValueError) as err:
+            _LOGGER.debug("Could not parse api_rate_remaining value: %s", err)
     active = False
     zone_remaining = None
     schedule_remaining = None

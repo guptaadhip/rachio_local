@@ -4,7 +4,6 @@ from __future__ import annotations
 import logging
 import time
 from datetime import datetime, timedelta, timezone
-from aiohttp import ClientSession
 from homeassistant.helpers import entity_registry as er
 from .const import (
     CLOUD_BASE_URL,
@@ -17,7 +16,12 @@ from .const import (
     PROGRAM_GET_V2,
     DOMAIN,
 )
-from .utils import get_update_interval
+from .utils import (
+    async_http_session,
+    encode_path_segment,
+    get_request_timeout,
+    get_update_interval,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -73,11 +77,16 @@ class RachioSmartHoseTimerHandler:
 
     async def _make_request(self, session, url: str, method: str = "GET", json_data: dict = None) -> dict | None:
         try:
+            timeout = get_request_timeout()
             if method == "POST":
-                async with session.post(url, headers=self.headers, json=json_data) as resp:
+                async with session.post(
+                    url, headers=self.headers, json=json_data, timeout=timeout
+                ) as resp:
                     return await self._process_response(resp, url)
             else:
-                async with session.get(url, headers=self.headers) as resp:
+                async with session.get(
+                    url, headers=self.headers, timeout=timeout
+                ) as resp:
                     return await self._process_response(resp, url)
         except Exception as err:
             _LOGGER.error("Error in _make_request: %s", err)
@@ -127,7 +136,7 @@ class RachioSmartHoseTimerHandler:
                 return cached["details"]
 
         # Fetch fresh data
-        url = f"{CLOUD_BASE_URL}/{PROGRAM_GET_V2.format(id=program_id)}"
+        url = f"{CLOUD_BASE_URL}/{PROGRAM_GET_V2.format(id=encode_path_segment(program_id))}"
         # Commented out to reduce log noise
         # _LOGGER.debug(f"Fetching fresh program details for {program_id}")
         data = await self._make_request(session, url)
@@ -199,9 +208,10 @@ class RachioSmartHoseTimerHandler:
         try:
             # Commented out to reduce log noise (called on every update)
             # _LOGGER.debug("Updating smart hose timer: %s", self.device_id)
-            async with ClientSession() as session:
+            encoded_device_id = encode_path_segment(self.device_id)
+            async with async_http_session(self.hass) as session:
                 # Get base station info
-                url = f"{CLOUD_BASE_URL}{VALVE_GET_BASE_STATION_ENDPOINT.format(id=self.device_id)}"
+                url = f"{CLOUD_BASE_URL}{VALVE_GET_BASE_STATION_ENDPOINT.format(id=encoded_device_id)}"
                 data = await self._make_request(session, url)
                 if data:
                     self.device_data = data
@@ -228,7 +238,7 @@ class RachioSmartHoseTimerHandler:
                     self.base_station_connected = False
 
                 # Get valves (zones)
-                url = f"{CLOUD_BASE_URL}{VALVE_LIST_VALVES_ENDPOINT.format(baseStationId=self.device_id)}"
+                url = f"{CLOUD_BASE_URL}{VALVE_LIST_VALVES_ENDPOINT.format(baseStationId=encoded_device_id)}"
                 data = await self._make_request(session, url)
                 if data:
                     self.zones = data.get("valves", [])
@@ -543,7 +553,7 @@ class RachioSmartHoseTimerHandler:
                                         _LOGGER.info(f"Found existing entity for program {program_id} not in schedules - will fetch details (likely disabled)")
 
                                         # Fetch the program details
-                                        url = f"{CLOUD_BASE_URL}/{PROGRAM_GET_V2.format(id=program_id)}"
+                                        url = f"{CLOUD_BASE_URL}/{PROGRAM_GET_V2.format(id=encode_path_segment(program_id))}"
                                         details = await self._make_request(session, url)
 
                                         if details and "program" in details:
@@ -1130,12 +1140,14 @@ class RachioSmartHoseTimerHandler:
         return False
 
     async def async_start_zone(self, zone_id, duration=600):
-        async with ClientSession() as session:
+        async with async_http_session(self.hass) as session:
             url = f"{CLOUD_BASE_URL}/{VALVE_START}"
             payload = {"valveId": zone_id, "durationSeconds": duration}
             method = session.put
             _LOGGER.info("Starting valve: %s with payload: %s", url, payload)
-            async with method(url, headers=self.headers, json=payload) as resp:
+            async with method(
+                url, headers=self.headers, json=payload, timeout=get_request_timeout()
+            ) as resp:
                 _LOGGER.info("Start response status: %s", resp.status)
                 if resp.status >= 400:
                     _LOGGER.error("Start response text: %s", await resp.text())
@@ -1234,11 +1246,13 @@ class RachioSmartHoseTimerHandler:
         _LOGGER.debug(f"Force stopped valve {zone_id} - cleared all local state")
 
         # Now make the API call
-        async with ClientSession() as session:
+        async with async_http_session(self.hass) as session:
             url = f"{CLOUD_BASE_URL}/{VALVE_STOP}"
             payload = {"valveId": zone_id}
             _LOGGER.info("Stopping valve: %s with payload: %s", url, payload)
-            async with session.put(url, headers=self.headers, json=payload) as resp:
+            async with session.put(
+                url, headers=self.headers, json=payload, timeout=get_request_timeout()
+            ) as resp:
                 _LOGGER.info("Stop response status: %s", resp.status)
                 resp.raise_for_status()
 
@@ -1251,12 +1265,14 @@ class RachioSmartHoseTimerHandler:
                     return True
 
     async def async_start_schedule(self, schedule_id):
-        async with ClientSession() as session:
-            url = f"{CLOUD_BASE_URL}/{PROGRAM_GET.format(id=schedule_id)}"
+        async with async_http_session(self.hass) as session:
+            url = f"{CLOUD_BASE_URL}/{PROGRAM_GET.format(id=encode_path_segment(schedule_id))}"
             payload = {"programId": schedule_id}
             method = session.put
             _LOGGER.info("Starting program: %s with payload: %s", url, payload)
-            async with method(url, headers=self.headers, json=payload) as resp:
+            async with method(
+                url, headers=self.headers, json=payload, timeout=get_request_timeout()
+            ) as resp:
                 _LOGGER.info("Start response status: %s", resp.status)
                 if resp.status in (200, 204):
                     self._pending_start[schedule_id] = time.time() + 60
